@@ -79,22 +79,27 @@ def is_rate_limited(ip, limit=5, window=60, bucket="download"):
 # ---- limits against overload ----
 MAX_ACTIVE_JOBS = int(os.environ.get("MAX_ACTIVE_JOBS", "3"))
 direct_slots = threading.BoundedSemaphore(MAX_ACTIVE_JOBS)  # for the extension's /download route
-MIN_FREE_DISK = 1024 * 1024 * 1024  # refuse new jobs when less than 1 GB is free
+MIN_FREE_MB = int(os.environ.get("MIN_FREE_MB", "150"))  # refuse new jobs when less than this much disk is free
 
 ALLOWED_TYPES = {"mp4", "mp3", "srt"}
 ALLOWED_QUALITIES = {"best", "1080p", "720p", "480p", "360p"}
 JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 def server_busy():
-    """True when too many downloads are running or the disk is almost full."""
+    """True when too many downloads are running or the disk is almost full (reason is printed in the logs)."""
     with jobs_lock:
         active = sum(1 for j in jobs.values() if j.get("status") in ("downloading", "processing"))
     if active >= MAX_ACTIVE_JOBS:
+        print(f"[busy] too many active jobs: {active} (max {MAX_ACTIVE_JOBS})", flush=True)
         return True
     try:
-        return shutil.disk_usage(DOWNLOAD_DIR).free < MIN_FREE_DISK
+        free_mb = shutil.disk_usage(DOWNLOAD_DIR).free // (1024 * 1024)
     except OSError:
         return False
+    if free_mb < MIN_FREE_MB:
+        print(f"[busy] low disk space: {free_mb} MB free (need {MIN_FREE_MB} MB)", flush=True)
+        return True
+    return False
 
 def check_url(url):
     """Return an error message if the URL is unsafe (not http/https, or points to a private/internal address)."""
