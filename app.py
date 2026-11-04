@@ -624,6 +624,27 @@ def security_headers(resp):
         resp.headers["Cache-Control"] = "no-store"
     return resp
 
+# ---- favicon (removes the /favicon.ico 404) ----
+FAVICON_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#7c5cff"/>'
+               '<path d="M32 14v24m-12-10l12 12 12-12M18 50h28" stroke="white" stroke-width="8" fill="none" '
+               'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+
+@app.route("/favicon.ico")
+def favicon():
+    return FAVICON_SVG, 200, {"Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400"}
+
+# ---- startup check: shows in the host's logs whether the background photos were really deployed ----
+def startup_check():
+    static_dir = os.path.join(app.root_path, "static")
+    names = ["cat1.jpg", "cat2.jpg", "cat3.jpg", "cat4.jpg"]
+    report = ", ".join(f"{n}: {'OK' if os.path.isfile(os.path.join(static_dir, n)) else 'MISSING'}" for n in names)
+    print(f"[startup] static folder ({static_dir}) -> {report}", flush=True)
+    try:
+        print("[startup] files in static/:", sorted(os.listdir(static_dir)), flush=True)
+    except OSError as e:
+        print("[startup] static/ folder not found:", e, flush=True)
+startup_check()
+
 def open_browser():
     webbrowser.open("http://127.0.0.1:5000")
 
