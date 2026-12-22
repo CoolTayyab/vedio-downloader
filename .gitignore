@@ -11,3 +11,4 @@ __pycache__/
 *cookies*.txt
 tools/
 live-url.txt
+.wrangler/

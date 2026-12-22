@@ -9,6 +9,26 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024  # API requests are tiny; reject big bodies
 
+class VisitorIP:
+    """Use the visitor IP sent by our own Pages address, and ignore that header from anyone else."""
+    def __init__(self, wsgi, key):
+        self.wsgi, self.key = wsgi, key.encode()
+
+    def __call__(self, env, start_response):
+        key = env.pop("HTTP_X_PROXY_KEY", "").encode("latin-1", "replace")
+        ip = env.pop("HTTP_X_VISITOR_IP", "")
+        if secrets.compare_digest(key, self.key):
+            try:
+                env["REMOTE_ADDR"] = str(ipaddress.ip_address(ip))
+            except ValueError:
+                pass
+        return self.wsgi(env, start_response)
+
+# Added before ProxyFix so it runs after it and has the last word.
+# On a host: set PROXY_KEY to the same secret the Pages forwarder (worker.js) sends
+if os.environ.get("PROXY_KEY"):
+    app.wsgi_app = VisitorIP(app.wsgi_app, os.environ["PROXY_KEY"])
+
 # Behind Railway/Back4app/Render the real client IP is in X-Forwarded-For.
 # Only trust it when TRUST_PROXY=1 (set in the Dockerfile), otherwise anyone could spoof it.
 if os.environ.get("TRUST_PROXY") == "1":
