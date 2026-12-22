@@ -1,8 +1,8 @@
-from flask import Flask, request, send_file, jsonify, render_template
+from flask import Flask, request, send_file, jsonify, render_template, g
 from flask_cors import CORS
 import yt_dlp
-import uuid, os, glob, time, threading, webbrowser, zipfile, re, shutil, socket, ipaddress
-from urllib.parse import urlparse
+import uuid, os, glob, io, time, threading, webbrowser, zipfile, re, secrets, shutil, socket, ipaddress
+from urllib.parse import urlparse, parse_qs
 from collections import defaultdict
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -22,6 +22,11 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 MAX_PLAYLIST_SIZE = 25  # max videos per batch
 
+MAX_FILE_BYTES = 500 * 1024 * 1024  # 500 MB per file
+
+class JobError(Exception):
+    """An error whose message is safe to show to the visitor."""
+
 class QuietLogger:
     """Keep server logs short: no download-progress spam, one trimmed line per error."""
     def debug(self, msg): pass
@@ -34,9 +39,9 @@ BASE_OPTS = {
     "logger": QuietLogger(),
     "noprogress": True,
     "socket_timeout": 30,
-    "max_filesize": 500 * 1024 * 1024,  # 500 MB per file
-
-    "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+    "max_filesize": MAX_FILE_BYTES,
+    # Do not force a YouTube player_client here: yt-dlp's defaults are kept up to date,
+    # while pinned clients stop returning formats whenever YouTube changes something.
     "noplaylist": True,
     "quiet": True,
     # Do NOT use the "generic" extractor: it would download any direct file link
@@ -47,21 +52,43 @@ BASE_OPTS = {
 # Only these file types may ever be served to users
 ALLOWED_EXTS = {".mp4", ".mp3", ".m4a", ".webm", ".mkv", ".srt", ".zip"}
 
-# ---- optional YouTube cookies (free fix for "Sign in to confirm you're not a bot") ----
-# Put the cookies.txt content, base64-encoded, in the environment variable YT_COOKIES_B64
-# (never commit the cookies file to GitHub).
+# ---- optional YouTube cookies (for "Sign in to confirm you're not a bot") ----
+# Set YT_COOKIES_FILE (path to a cookies.txt outside this project) or YT_COOKIES_B64 (its base64 content).
+# Use a spare Google account, never your main one, and never commit the file to GitHub.
 import base64
-COOKIE_PATH = "/tmp/yt_cookies.txt" if os.name != "nt" else os.path.join(os.environ.get("TEMP", "."), "yt_cookies.txt")
-_b64 = os.environ.get("YT_COOKIES_B64", "").strip()
-if _b64:
+COOKIE_DOMAINS = ("youtube.com", "google.com")
+
+def filter_cookies(text):
+    """Keep only YouTube/Google cookies, so an export of the whole browser never logs visitors in elsewhere."""
+    keep = ["# Netscape HTTP Cookie File"]
+    for line in text.splitlines():
+        parts = line.split("\t")
+        domain = parts[0].removeprefix("#HttpOnly_").lstrip(".").lower()
+        if len(parts) == 7 and any(domain == d or domain.endswith("." + d) for d in COOKIE_DOMAINS):
+            keep.append(line)
+    return "\n".join(keep) + "\n" if len(keep) > 1 else ""
+
+def load_cookies():
     try:
-        with open(COOKIE_PATH, "wb") as _f:
-            _f.write(base64.b64decode(_b64))
-        BASE_OPTS["cookiefile"] = COOKIE_PATH
-        # the android client ignores cookies, so use yt-dlp's default clients when cookies are set
-        BASE_OPTS.pop("extractor_args", None)
-    except Exception as _e:
-        print("Could not load YT_COOKIES_B64:", _e)
+        path = os.environ.get("YT_COOKIES_FILE", "").strip()
+        if path:
+            with open(path, encoding="utf-8") as f:
+                return filter_cookies(f.read())
+        b64 = os.environ.get("YT_COOKIES_B64", "").strip()
+        return filter_cookies(base64.b64decode(b64).decode("utf-8")) if b64 else ""
+    except Exception as e:
+        print("Could not load YouTube cookies:", type(e).__name__, flush=True)
+        return ""
+
+COOKIES_TEXT = load_cookies()
+
+def base_opts(**kw):
+    """Fresh yt-dlp options. Cookies stay in memory, one copy per download, and are never written to disk."""
+    opts = dict(BASE_OPTS)
+    if COOKIES_TEXT:
+        opts["cookiefile"] = io.StringIO(COOKIES_TEXT)
+    opts.update(kw)
+    return opts
 
 # ---- rate limits per IP and per kind of request ----
 hits = defaultdict(list)
@@ -78,20 +105,17 @@ def is_rate_limited(ip, limit=5, window=60, bucket="download"):
 
 # ---- limits against overload ----
 MAX_ACTIVE_JOBS = int(os.environ.get("MAX_ACTIVE_JOBS", "3"))
-direct_slots = threading.BoundedSemaphore(MAX_ACTIVE_JOBS)  # for the extension's /download route
+MAX_JOBS_PER_IP = int(os.environ.get("MAX_JOBS_PER_IP", "2"))  # one visitor cannot take every slot
+MAX_JOB_SECONDS = 2 * 3600  # stop downloads that run longer than this
 MIN_FREE_MB = int(os.environ.get("MIN_FREE_MB", "150"))  # refuse new jobs when less than this much disk is free
 
 ALLOWED_TYPES = {"mp4", "mp3", "srt"}
 ALLOWED_QUALITIES = {"best", "1080p", "720p", "480p", "360p"}
 JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
-def server_busy():
-    """True when too many downloads are running or the disk is almost full (reason is printed in the logs)."""
-    with jobs_lock:
-        active = sum(1 for j in jobs.values() if j.get("status") in ("downloading", "processing"))
-    if active >= MAX_ACTIVE_JOBS:
-        print(f"[busy] too many active jobs: {active} (max {MAX_ACTIVE_JOBS})", flush=True)
-        return True
+ACTIVE = ("downloading", "processing")
+
+def low_disk():
     try:
         free_mb = shutil.disk_usage(DOWNLOAD_DIR).free // (1024 * 1024)
     except OSError:
@@ -100,6 +124,31 @@ def server_busy():
         print(f"[busy] low disk space: {free_mb} MB free (need {MIN_FREE_MB} MB)", flush=True)
         return True
     return False
+
+def reserve_job(ip):
+    """Check the limits and take a slot in one step (no race). Returns a job id, or None when busy."""
+    if low_disk():
+        return None
+    with jobs_lock:
+        active = [j for j in jobs.values() if j.get("status") in ACTIVE]
+        if len(active) >= MAX_ACTIVE_JOBS or sum(j.get("ip") == ip for j in active) >= MAX_JOBS_PER_IP:
+            print(f"[busy] {len(active)} active jobs (max {MAX_ACTIVE_JOBS}, {MAX_JOBS_PER_IP} per visitor)", flush=True)
+            return None
+        job_id = uuid.uuid4().hex
+        jobs[job_id] = {"created": time.time(), "ip": ip, "status": "downloading", "percent": 0, "detail": "Starting..."}
+        return job_id
+
+def check_limits(d):
+    """Progress-hook guard. max_filesize is ignored for HLS/DASH streams, so count real bytes too."""
+    if (d.get("downloaded_bytes") or 0) > MAX_FILE_BYTES:
+        raise JobError("This video is too large (max 500 MB). Please choose a lower quality.")
+    if low_disk():
+        raise JobError("The server is out of space right now. Please try again later.")
+
+def reject_live(info, *, incomplete=False):
+    if info.get("is_live"):
+        raise JobError("Live streams cannot be downloaded.")
+    return None
 
 def check_url(url):
     """Return an error message if the URL is unsafe (not http/https, or points to a private/internal address)."""
@@ -111,9 +160,20 @@ def check_url(url):
         return "Please paste a valid link."
     if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
         return "Please paste a valid http or https link."
+    host = u.hostname.lower()
+    if host == "youtube.com" or host.endswith(".youtube.com"):
+        # personal pages of whichever account the server's cookies belong to
+        if u.path.startswith("/feed") or {"WL", "LL", "LM"} & set(parse_qs(u.query).get("list", [])):
+            return "Personal YouTube lists cannot be downloaded."
     try:
-        infos = socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError:
+        return "Please paste a valid link."
+    if port not in (80, 443):
+        return "This link is not allowed."
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError):
         return "This link's website could not be found. Please check the link."
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
@@ -149,23 +209,31 @@ def janitor():
     while True:
         time.sleep(300)
         now = time.time()
+        with jobs_lock:
+            for jid, v in list(jobs.items()):
+                age = now - v.get("created", now)
+                if v.get("status") in ACTIVE:
+                    if age > MAX_JOB_SECONDS:
+                        v["cancel"] = v["discard"] = True
+                elif age > 3600:
+                    jobs.pop(jid)
+            running = tuple(jid for jid, v in jobs.items() if v.get("status") in ACTIVE)
         for f in glob.glob(os.path.join(DOWNLOAD_DIR, "*")):
             try:
-                if now - os.path.getmtime(f) > 3600:
+                if not os.path.basename(f).startswith(running) and now - os.path.getmtime(f) > 3600:
                     os.remove(f)
             except OSError:
                 pass
-        with jobs_lock:
-            for jid in [j for j, v in jobs.items() if now - v.get("created", now) > 3600]:
-                jobs.pop(jid, None)
         with hits_lock:
             for k in [k for k, v in hits.items() if not v or now - v[-1] > 3600]:
                 hits.pop(k, None)
 
 threading.Thread(target=janitor, daemon=True).start()
 
-def friendly_error_message(raw):
-    r = (raw or "").lower()
+def friendly_error_message(ex):
+    if isinstance(ex, JobError):
+        return str(ex)
+    r = str(ex or "").lower()
     if "not a bot" in r or "confirm you" in r:
         return "YouTube is temporarily blocking this server, so this link cannot be downloaded right now. Please try again later or try a link from another site."
     if "no subtitles" in r:
@@ -174,7 +242,7 @@ def friendly_error_message(raw):
         return "This video is private and cannot be downloaded."
     if "unavailable" in r or "removed" in r or "deleted" in r:
         return "This video is unavailable. It may have been removed."
-    if "sign in" in r or "age" in r and "restrict" in r:
+    if "sign in" in r or "logged-in" in r or "log in" in r or "age-restricted" in r or "confirm your age" in r:
         return "This video is age-restricted or requires login, so it cannot be downloaded."
     if "copyright" in r:
         return "This video is blocked due to copyright."
@@ -192,13 +260,12 @@ def friendly_error_message(raw):
         return "Live streams cannot be downloaded."
     return "Something went wrong while processing this link. Please check the URL and try again."
 
-def build_format(media_type, quality):
+def format_opts(media_type, quality):
+    """Prefer the asked resolution and mp4, but always fall back to whatever the site offers."""
     if media_type == "mp3":
-        return "bestaudio/best"
-    if quality == "best":
-        return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
-    h = quality.replace("p", "")
-    return f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/best[height<={h}][ext=mp4]/best[height<={h}]"
+        return {"format": "bestaudio/best"}
+    res = "res" if quality == "best" else f"res:{quality.rstrip('p')}"
+    return {"format": "bv*+ba/b", "format_sort": [res, "ext:mp4:m4a"], "match_filter": reject_live}
 
 SUB_LANGS = {"en", "ur", "hi", "ar", "es", "fr", "de", "pt", "ru", "tr", "id", "bn"}
 
@@ -208,6 +275,8 @@ def apply_media_opts(opts, media_type, subs=""):
         opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]
     else:
         opts["merge_output_format"] = "mp4"
+        opts["postprocessors"] = [{"key": "FFmpegVideoRemuxer",
+                                   "preferedformat": "flv>mp4/ts>mp4/mov>mp4/avi>mp4/3gp>mp4/m4v>mp4"}]
     return opts
 
 SUB_CLIENT_ATTEMPTS = [["tv"], ["web_embedded"], ["tv_simply"], ["ios"], ["web", "mweb"]]
@@ -217,7 +286,7 @@ def download_subs(url, outtmpl, subs, job_id, playlist_items=None):
     clients first and stop as soon as an .srt file exists."""
     last_err = None
     for clients in SUB_CLIENT_ATTEMPTS:
-        opts = dict(BASE_OPTS,
+        opts = base_opts(
                     extractor_args={"youtube": {"player_client": clients}},
                     skip_download=True, ignore_no_formats_error=True,
                     writesubtitles=True, writeautomaticsub=True,
@@ -249,20 +318,20 @@ def resolve_range(total, start, end):
         start = int(start) if start not in (None, "") else 1
         end = int(end) if end not in (None, "") else min(total, start + MAX_PLAYLIST_SIZE - 1)
     except (TypeError, ValueError):
-        raise ValueError("Start and end must be numbers.")
+        raise JobError("Start and end must be numbers.")
     if start < 1 or end < start:
-        raise ValueError("Invalid range: start must be 1 or more and end must not be less than start.")
+        raise JobError("Invalid range: start must be 1 or more and end must not be less than start.")
     if start > total:
-        raise ValueError(f"This playlist only has {total} videos.")
+        raise JobError(f"This playlist only has {total} videos.")
     end = min(end, total)
     if end - start + 1 > MAX_PLAYLIST_SIZE:
-        raise ValueError(f"You can download at most {MAX_PLAYLIST_SIZE} videos at a time. Please choose a smaller range.")
+        raise JobError(f"You can download at most {MAX_PLAYLIST_SIZE} videos at a time. Please choose a smaller range.")
     return start, end
 
 def run_download_job(job_id, url, media_type, quality, start, end, subs=""):
     try:
         set_job(job_id, status="downloading", percent=0, detail="Checking link...")
-        probe_opts = dict(BASE_OPTS, noplaylist=False, extract_flat=True)
+        probe_opts = base_opts( noplaylist=False, extract_flat=True)
         with yt_dlp.YoutubeDL(probe_opts) as ydl:
             info = ydl.extract_info(url, download=False)
         is_playlist = info.get("_type") == "playlist" and info.get("entries")
@@ -276,26 +345,25 @@ def run_download_job(job_id, url, media_type, quality, start, end, subs=""):
     except yt_dlp.utils.DownloadCancelled:
         remove_job_files(job_id)
         set_job(job_id, status="cancelled", detail="Cancelled")
-    except ValueError as ve:
-        set_job(job_id, status="error", error=str(ve))
     except Exception as ex:
         remove_job_files(job_id)
         if is_cancelled(job_id):
             set_job(job_id, status="cancelled", detail="Cancelled")
         else:
-            set_job(job_id, status="error", error=friendly_error_message(str(ex)))
+            set_job(job_id, status="error", error=friendly_error_message(ex))
 
 def run_single_download_job(job_id, url, media_type, quality, subs=""):
     def hook(d):
         check_cancel(job_id)
+        check_limits(d)
         if d["status"] == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             pct = (d.get("downloaded_bytes", 0) / total * 100) if total else 0
             set_job(job_id, status="downloading", percent=round(pct, 1), detail="")
         elif d["status"] == "finished":
             set_job(job_id, status="processing", percent=100, detail="Processing...")
-    opts = dict(BASE_OPTS,
-                format=build_format(media_type, quality),
+    opts = base_opts(
+                **format_opts(media_type, quality),
                 outtmpl=os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s"),
                 progress_hooks=[hook])
     apply_media_opts(opts, media_type, subs)
@@ -351,6 +419,7 @@ def run_playlist_download_job(job_id, url, media_type, quality, playlist_title, 
     batch = end - start + 1
     def hook(d):
         check_cancel(job_id)
+        check_limits(d)
         idx = d.get("info_dict", {}).get("playlist_index") or start
         pos = max(1, min(batch, idx - start + 1))
         if d["status"] == "downloading":
@@ -360,10 +429,10 @@ def run_playlist_download_job(job_id, url, media_type, quality, playlist_title, 
             set_job(job_id, status="downloading", percent=round(pct, 1), detail=f"Video {pos} of {batch}")
         elif d["status"] == "finished":
             set_job(job_id, detail=f"Video {pos} of {batch} - processing")
-    opts = dict(BASE_OPTS,
+    opts = base_opts(
                 noplaylist=False,
                 playlist_items=f"{start}-{end}",
-                format=build_format(media_type, quality),
+                **format_opts(media_type, quality),
                 outtmpl=os.path.join(DOWNLOAD_DIR, f"{job_id}_%(playlist_index)s - %(title)s.%(ext)s"),
                 progress_hooks=[hook],
                 ignoreerrors=True)
@@ -470,7 +539,7 @@ def api_info():
     if bad:
         return jsonify({"error": bad}), 400
     try:
-        opts = dict(BASE_OPTS, noplaylist=False, extract_flat=True)
+        opts = base_opts( noplaylist=False, extract_flat=True)
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         if info.get("_type") == "playlist" and info.get("entries"):
@@ -486,7 +555,7 @@ def api_info():
         return jsonify({"type": "video", "title": info.get("title"), "thumbnail": info.get("thumbnail"),
                         "duration": info.get("duration"), "uploader": info.get("uploader")})
     except Exception as ex:
-        return jsonify({"error": friendly_error_message(str(ex))}), 400
+        return jsonify({"error": friendly_error_message(ex)}), 400
 
 @app.route("/api/start-download", methods=["POST"])
 def start_download():
@@ -508,10 +577,9 @@ def start_download():
     subs = data.get("subs", "")
     if subs not in SUB_LANGS:
         subs = ""
-    if server_busy():
+    job_id = reserve_job(ip)
+    if not job_id:
         return jsonify({"error": "The server is busy right now. Please try again in a minute."}), 503
-    job_id = uuid.uuid4().hex
-    set_job(job_id, status="downloading", percent=0, detail="Starting...")
     threading.Thread(target=run_download_job, args=(job_id, url, media_type, quality, start, end, subs), daemon=True).start()
     return jsonify({"job_id": job_id})
 
@@ -565,6 +633,9 @@ def fetch(job_id):
 @app.route("/download")
 def download():
     ip = request.remote_addr
+    # other websites must not be able to start downloads with an <img>, <iframe>, <video> ... tag
+    if request.headers.get("Sec-Fetch-Dest", "empty") not in ("empty", "document"):
+        return jsonify({"error": "Not allowed."}), 403
     if is_rate_limited(ip, bucket="direct"):
         return jsonify({"error": "Too many requests. Please wait a minute."}), 429
     url = request.args.get("url", "").strip()
@@ -577,14 +648,15 @@ def download():
         return jsonify({"error": bad}), 400
     if media_type not in ("mp4", "mp3") or quality not in ALLOWED_QUALITIES:
         return jsonify({"error": "Invalid options."}), 400
-    if not direct_slots.acquire(blocking=False) or server_busy():
-        try: direct_slots.release()
-        except ValueError: pass
+    job_id = reserve_job(ip)
+    if not job_id:
         return jsonify({"error": "The server is busy right now. Please try again in a minute."}), 503
-    job_id = uuid.uuid4().hex
+    def hook(d):
+        check_cancel(job_id)
+        check_limits(d)
     try:
-        opts = dict(BASE_OPTS, format=build_format(media_type, quality),
-                    outtmpl=os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s"))
+        opts = base_opts( **format_opts(media_type, quality),
+                    outtmpl=os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s"), progress_hooks=[hook])
         apply_media_opts(opts, media_type)
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -603,10 +675,18 @@ def download():
         return resp
     except Exception as ex:
         remove_job_files(job_id)
-        return jsonify({"error": friendly_error_message(str(ex))}), 400
+        return jsonify({"error": friendly_error_message(ex)}), 400
     finally:
-        try: direct_slots.release()
-        except ValueError: pass
+        with jobs_lock:
+            jobs.pop(job_id, None)
+
+@app.before_request
+def make_nonce():
+    g.csp_nonce = secrets.token_urlsafe(16)
+
+@app.context_processor
+def nonce_for_templates():
+    return {"csp_nonce": g.get("csp_nonce", "")}
 
 @app.after_request
 def security_headers(resp):
@@ -616,7 +696,7 @@ def security_headers(resp):
     resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     resp.headers.setdefault("Content-Security-Policy",
         "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; "
-        "script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; "
+        f"script-src 'nonce-{g.get('csp_nonce', '')}'; connect-src 'self'; frame-ancestors 'none'; "
         "base-uri 'none'; form-action 'self'")
     if request.is_secure:
         resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
@@ -649,6 +729,6 @@ def open_browser():
     webbrowser.open("http://127.0.0.1:5000")
 
 if __name__ == "__main__":
-    if os.environ.get("WERKZEUG_RUN_MAIN") != "true":
-        threading.Timer(1.0, open_browser).start()
-    app.run(debug=True)
+    # never debug=True: its error page lets anyone who can reach it run code on this computer
+    threading.Timer(1.0, open_browser).start()
+    app.run(host="127.0.0.1", port=5000, threaded=True)

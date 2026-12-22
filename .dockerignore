@@ -1,0 +1,12 @@
+.git
+venv
+.venv
+downloads
+extension
+tests
+__pycache__
+*.pyc
+.env
+*cookies*.txt
+tools/
+live-url.txt

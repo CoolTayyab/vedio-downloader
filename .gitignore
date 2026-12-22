@@ -1,5 +1,13 @@
 venv/
+.venv/
 downloads/*
 !downloads/.gitkeep
 __pycache__/
 *.pyc
+*.mp4
+*.mp3
+*.zip
+.env
+*cookies*.txt
+tools/
+live-url.txt
