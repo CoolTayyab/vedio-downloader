@@ -12,6 +12,7 @@ os.chdir(ROOT)
 if sys.stdout is None:  # started in the background with pythonw: write to a file instead of a window
     sys.stdout = sys.stderr = open("live.log", "w", encoding="utf-8", buffering=1)
 os.environ.pop("TRUST_PROXY", None)  # waitress reads the real visitor IP itself (below)
+os.environ.setdefault("ALLOWED_ORIGINS", "https://tayyabsdownloader.pythonanywhere.com")  # our second address
 import app
 
 PORT = 5000

@@ -36,14 +36,26 @@ if os.environ.get("TRUST_PROXY") == "1":
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 # The web page uses same-origin requests (no CORS needed). Only the browser extension may call the API cross-origin.
-CORS(app, resources={r"/api/*": {"origins": [re.compile(r"^chrome-extension://[a-p]{32}$")]}})
+# ALLOWED_ORIGINS (comma separated) adds our own second address, see PEER_API below.
+CORS(app, resources={r"/api/*": {"origins": [re.compile(r"^chrome-extension://[a-p]{32}$")]
+                                 + [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]}},
+     expose_headers=["Content-Disposition"])
+
+# For hosts without threads and with a site allowlist (PythonAnywhere free):
+# SYNC_JOBS=1    run each download inside its own request instead of in a background thread
+# LOCAL_SITES    comma separated sites this server can reach itself
+# PEER_API       address of our other server; the page sends every other link there
+SYNC_JOBS = os.environ.get("SYNC_JOBS") == "1"
+LOCAL_SITES = [d.strip() for d in os.environ.get("LOCAL_SITES", "").split(",") if d.strip()]
+PEER_API = os.environ.get("PEER_API", "").rstrip("/")
 
 DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 MAX_PLAYLIST_SIZE = 25  # max videos per batch
 
-MAX_FILE_BYTES = 500 * 1024 * 1024  # 500 MB per file
+MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "500"))
+MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
 
 class JobError(Exception):
     """An error whose message is safe to show to the visitor."""
@@ -162,7 +174,7 @@ def reserve_job(ip):
 def check_limits(d):
     """Progress-hook guard. max_filesize is ignored for HLS/DASH streams, so count real bytes too."""
     if (d.get("downloaded_bytes") or 0) > MAX_FILE_BYTES:
-        raise JobError("This video is too large (max 500 MB). Please choose a lower quality.")
+        raise JobError(f"This video is too large (max {MAX_FILE_MB} MB). Please choose a lower quality.")
     if low_disk():
         raise JobError("The server is out of space right now. Please try again later.")
 
@@ -267,27 +279,31 @@ def janitor():
     """Every 5 min: delete leftover files/jobs older than 60 min (abandoned downloads)."""
     while True:
         time.sleep(300)
-        now = time.time()
-        with jobs_lock:
-            for jid, v in list(jobs.items()):
-                age = now - v.get("created", now)
-                if v.get("status") in ACTIVE:
-                    if age > MAX_JOB_SECONDS:
-                        v["cancel"] = v["discard"] = True
-                elif age > 3600:
-                    jobs.pop(jid)
-            running = tuple(jid for jid, v in jobs.items() if v.get("status") in ACTIVE)
-        for f in glob.glob(os.path.join(DOWNLOAD_DIR, "*")):
-            try:
-                if not os.path.basename(f).startswith(running) and now - os.path.getmtime(f) > 3600:
-                    os.remove(f)
-            except OSError:
-                pass
-        with hits_lock:
-            for k in [k for k, v in hits.items() if not v or now - v[-1] > 3600]:
-                hits.pop(k, None)
+        clean_up(3600)
 
-threading.Thread(target=janitor, daemon=True).start()
+def clean_up(max_age):
+    now = time.time()
+    with jobs_lock:
+        for jid, v in list(jobs.items()):
+            age = now - v.get("created", now)
+            if v.get("status") in ACTIVE:
+                if age > MAX_JOB_SECONDS:
+                    v["cancel"] = v["discard"] = True
+            elif age > max_age:
+                jobs.pop(jid)
+        running = tuple(jid for jid, v in jobs.items() if v.get("status") in ACTIVE)
+    for f in glob.glob(os.path.join(DOWNLOAD_DIR, "*")):
+        try:
+            if not os.path.basename(f).startswith(running) and now - os.path.getmtime(f) > max_age:
+                os.remove(f)
+        except OSError:
+            pass
+    with hits_lock:
+        for k in [k for k, v in hits.items() if not v or now - v[-1] > 3600]:
+            hits.pop(k, None)
+
+if not SYNC_JOBS:
+    threading.Thread(target=janitor, daemon=True).start()
 
 def friendly_error_message(ex):
     if isinstance(ex, JobError):
@@ -684,10 +700,16 @@ def start_download():
     subs = data.get("subs", "")
     if subs not in SUB_LANGS:
         subs = ""
+    if SYNC_JOBS:
+        clean_up(600)
     job_id = reserve_job(ip)
     if not job_id:
         return jsonify({"error": "The server is busy right now. Please try again in a minute."}), 503
-    threading.Thread(target=run_download_job, args=(job_id, url, media_type, quality, start, end, subs), daemon=True).start()
+    job = (job_id, url, media_type, quality, start, end, subs)
+    if SYNC_JOBS:
+        run_download_job(*job)
+    else:
+        threading.Thread(target=run_download_job, args=job, daemon=True).start()
     return jsonify({"job_id": job_id})
 
 @app.route("/api/cancel/<job_id>", methods=["POST"])
@@ -733,7 +755,13 @@ def fetch(job_id):
         except OSError: pass
         with jobs_lock:
             jobs.pop(job_id, None)
-    threading.Thread(target=cleanup, daemon=True).start()
+    if SYNC_JOBS:  # small disk: delete now, the open file can still be sent (Linux)
+        try: os.remove(path)
+        except OSError: pass
+        with jobs_lock:
+            jobs.pop(job_id, None)
+    else:
+        threading.Thread(target=cleanup, daemon=True).start()
     return resp
 
 # direct flow used by the Chrome extension (single video, no progress)
@@ -793,7 +821,7 @@ def make_nonce():
 
 @app.context_processor
 def nonce_for_templates():
-    return {"csp_nonce": g.get("csp_nonce", "")}
+    return {"csp_nonce": g.get("csp_nonce", ""), "peer_api": PEER_API, "local_sites": LOCAL_SITES}
 
 @app.after_request
 def security_headers(resp):
@@ -803,7 +831,7 @@ def security_headers(resp):
     resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     resp.headers.setdefault("Content-Security-Policy",
         "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; "
-        f"script-src 'nonce-{g.get('csp_nonce', '')}'; connect-src 'self'; frame-ancestors 'none'; "
+        f"script-src 'nonce-{g.get('csp_nonce', '')}'; connect-src 'self' {PEER_API}; frame-ancestors 'none'; "
         "base-uri 'none'; form-action 'self'")
     if request.is_secure:
         resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
