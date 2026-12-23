@@ -67,6 +67,16 @@ class Security(unittest.TestCase):
             [t.start() for t in ts]; [t.join() for t in ts]
         self.assertEqual(len(seen), 1)
 
+    def test_share_links_stay_on_their_site(self):
+        def go(location, url="https://www.facebook.com/share/r/abc/"):
+            err = a.urllib.error.HTTPError(url, 302, "", {"Location": location}, None)
+            with mock.patch.object(a.urllib.request.OpenerDirector, "open", side_effect=err), resolves_to("8.8.8.8"):
+                return a.resolve_share_link(url)
+        self.assertEqual(go("https://www.facebook.com/reel/1/?rdid=x&share_url=y"), "https://www.facebook.com/reel/1/")
+        for bad in ("http://127.0.0.1/", "https://evil.example/", "https://facebook.com.evil.example/", "file:///c:/x"):
+            self.assertEqual(go(bad), "https://www.facebook.com/share/r/abc/")
+        self.assertEqual(go("https://evil.example/", "https://youtu.be/x"), "https://youtu.be/x")
+
 
 if __name__ == "__main__":
     unittest.main()

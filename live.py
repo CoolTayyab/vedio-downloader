@@ -4,15 +4,18 @@ Starts the app on 127.0.0.1 only, opens a free Cloudflare quick tunnel to it, th
 permanent address (https://tayyabdownloader.pages.dev) at that tunnel. The tunnel's own address
 changes on every start; the permanent one does not.
 """
-import atexit, os, re, secrets, subprocess, threading, time
+import atexit, os, re, secrets, socket, subprocess, sys, threading, time
 from waitress import serve
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 os.chdir(ROOT)
+if sys.stdout is None:  # started in the background with pythonw: write to a file instead of a window
+    sys.stdout = sys.stderr = open("live.log", "w", encoding="utf-8", buffering=1)
 os.environ.pop("TRUST_PROXY", None)  # waitress reads the real visitor IP itself (below)
 import app
 
 PORT = 5000
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 PROJECT = "tayyabdownloader"
 CLOUDFLARED = os.path.join(ROOT, "tools", "cloudflared", "cloudflared.exe")
 WRANGLER = os.path.join(ROOT, "tools", "wrangler", "node_modules", "wrangler", "bin", "wrangler.js")
@@ -34,7 +37,7 @@ def publish(origin):
     for _ in range(5):
         r = subprocess.run(["node", WRANGLER, "pages", "deploy", SITE_DIR, "--project-name", PROJECT, "--branch", "main",
                             "--commit-dirty=true"], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           stdin=subprocess.DEVNULL, env={**os.environ, "WRANGLER_SEND_METRICS": "false",
+                           stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, env={**os.environ, "WRANGLER_SEND_METRICS": "false",
                                 "XDG_CONFIG_HOME": LOGIN_DIR})
         if r.returncode == 0:
             print(f"\nLIVE: https://{PROJECT}.pages.dev\n", flush=True)
@@ -46,7 +49,8 @@ def publish(origin):
 def tunnel():
     while True:
         p = subprocess.Popen([CLOUDFLARED, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                             creationflags=NO_WINDOW)
         atexit.register(p.kill)
         for line in p.stdout:
             m = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", line)
@@ -62,6 +66,9 @@ def tunnel():
 
 
 if __name__ == "__main__":
+    with socket.socket() as probe:
+        if probe.connect_ex(("127.0.0.1", PORT)) == 0:
+            sys.exit(f"The site is already running on this computer (port {PORT}).")
     threading.Thread(target=tunnel, daemon=True).start()
     # Only the tunnel on this computer may say who the visitor is, so rate limits cannot be spoofed.
     serve(app.VisitorIP(app.app, PROXY_KEY), host="127.0.0.1", port=PORT, threads=16, trusted_proxy="127.0.0.1",

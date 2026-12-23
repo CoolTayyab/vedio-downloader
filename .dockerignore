@@ -11,3 +11,4 @@ __pycache__
 tools/
 live-url.txt
 .wrangler/
+live.log

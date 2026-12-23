@@ -2,7 +2,8 @@ from flask import Flask, request, send_file, jsonify, render_template, g
 from flask_cors import CORS
 import yt_dlp
 import copy, uuid, os, glob, io, time, threading, webbrowser, zipfile, re, secrets, shutil, socket, ipaddress
-from urllib.parse import urlparse, parse_qs
+import urllib.request
+from urllib.parse import urlparse, parse_qs, parse_qsl, urlencode, urljoin
 from collections import defaultdict
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -201,6 +202,44 @@ def check_url(url):
             return "This link is not allowed."
     return None
 
+# Share links that yt-dlp cannot read itself; they redirect to the real post.
+SHARE_LINKS = {"facebook.com": re.compile(r"^/share/"), "instagram.com": re.compile(r"^/share/"),
+               "reddit.com": re.compile(r"/s/")}
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args): return None
+
+def share_site(url):
+    host = (urlparse(url).hostname or "").lower()
+    return next((d for d in SHARE_LINKS if host == d or host.endswith("." + d)), None)
+
+def resolve_share_link(url):
+    """Turn a facebook.com/share/... style link into the real video link. Other links come back unchanged.
+    Only follows redirects that stay on the same site, and checks every step like a pasted link."""
+    site, current = share_site(url), url
+    if not site:
+        return url
+    opener = urllib.request.build_opener(_NoRedirect)
+    for _ in range(4):
+        if not SHARE_LINKS[site].search(urlparse(current).path):
+            u = urlparse(current)
+            query = [(k, v) for k, v in parse_qsl(u.query) if k not in ("rdid", "share_url")]
+            return u._replace(query=urlencode(query), fragment="").geturl()
+        target = None
+        try:
+            opener.open(urllib.request.Request(current, headers={"User-Agent": "curl/8"}), timeout=15).close()
+        except urllib.error.HTTPError as e:
+            target = e.headers.get("Location") if e.code in (301, 302, 303, 307, 308) else None
+            e.close()
+        except OSError:
+            pass
+        if not target:
+            return url
+        current = urljoin(current, target)
+        if share_site(current) != site or check_url(current):
+            return url
+    return url
+
 jobs = {}
 jobs_lock = threading.Lock()
 
@@ -270,7 +309,7 @@ def friendly_error_message(ex):
         return "The site refused the request (403). Please try again in a moment."
     if "404" in r:
         return "Video not found. Please check the link."
-    if "unsupported url" in r:
+    if "unsupported url" in r or "no suitable extractor" in r:
         return "This link is not supported. Please paste a direct video link."
     if "ffmpeg" in r:
         return "Server is missing a required tool (ffmpeg) to process this video."
@@ -399,6 +438,7 @@ def download_link(opts, url, info=None):
 def run_download_job(job_id, url, media_type, quality, start, end, subs=""):
     try:
         set_job(job_id, status="downloading", percent=0, detail="Checking link (can take up to 30 seconds)...")
+        url = resolve_share_link(url)
         info = read_link(url)
         check_cancel(job_id)
         is_playlist = info.get("_type") == "playlist" and info.get("entries")
@@ -608,7 +648,7 @@ def api_info():
     if bad:
         return jsonify({"error": bad}), 400
     try:
-        info = read_link(url)
+        info = read_link(resolve_share_link(url))
         if info.get("_type") == "playlist" and info.get("entries"):
             entries = [e for e in info["entries"] if e]
             count = info.get("playlist_count") or len(entries)
@@ -726,7 +766,7 @@ def download():
                     outtmpl=os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s"), progress_hooks=[hook])
         apply_media_opts(opts, media_type)
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            info = ydl.extract_info(resolve_share_link(url), download=True)
         title = safe_name(info.get("title"))
         files = [f for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"{job_id}.*"))
                  if os.path.splitext(f)[1].lower() in ALLOWED_EXTS]
