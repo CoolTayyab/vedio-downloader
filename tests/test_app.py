@@ -56,6 +56,17 @@ class Security(unittest.TestCase):
     def test_internal_errors_are_hidden(self):
         self.assertNotIn("secret", a.friendly_error_message(ValueError("secret path")))
 
+    def test_link_is_read_once_for_preview_and_download(self):
+        a.info_cache.clear()
+        seen = []
+        def fake(ydl, url, **kw):
+            seen.append(url); a.time.sleep(0.2)
+            return {"id": "x", "title": "t"}
+        with mock.patch.object(a.yt_dlp.YoutubeDL, "extract_info", fake):
+            ts = [a.threading.Thread(target=a.read_link, args=("https://v.example/1",)) for _ in range(3)]
+            [t.start() for t in ts]; [t.join() for t in ts]
+        self.assertEqual(len(seen), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

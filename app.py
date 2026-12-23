@@ -1,7 +1,7 @@
 from flask import Flask, request, send_file, jsonify, render_template, g
 from flask_cors import CORS
 import yt_dlp
-import uuid, os, glob, io, time, threading, webbrowser, zipfile, re, secrets, shutil, socket, ipaddress
+import copy, uuid, os, glob, io, time, threading, webbrowser, zipfile, re, secrets, shutil, socket, ipaddress
 from urllib.parse import urlparse, parse_qs
 from collections import defaultdict
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -348,12 +348,59 @@ def resolve_range(total, start, end):
         raise JobError(f"You can download at most {MAX_PLAYLIST_SIZE} videos at a time. Please choose a smaller range.")
     return start, end
 
+# ---- reading a link is the slow part (10-35 s on YouTube), so do it once and reuse it ----
+INFO_TTL = 600
+info_cache = {}  # url -> (time, raw yt-dlp result); single videos only
+info_lock = threading.Lock()
+link_locks = [threading.Lock() for _ in range(32)]
+
+def read_link(url):
+    """Raw yt-dlp result for a link. Single videos are remembered for 10 minutes, playlists come back flat.
+    If the same link is already being read (preview still loading), wait for that result."""
+    with link_locks[hash(url) % len(link_locks)]:
+        return _read_link(url)
+
+def _read_link(url):
+    now = time.time()
+    with info_lock:
+        for k in [k for k, v in info_cache.items() if now - v[0] > INFO_TTL]:
+            info_cache.pop(k)
+        hit = info_cache.get(url)
+        if hit:
+            return copy.deepcopy(hit[1])
+    with yt_dlp.YoutubeDL(base_opts(noplaylist=False, extract_flat=True)) as ydl:
+        info = ydl.extract_info(url, download=False, process=False)
+        for _ in range(3):  # short links and redirects point to the real page
+            if info.get("_type") not in ("url", "url_transparent"):
+                break
+            info = ydl.extract_info(info["url"], download=False, process=False, ie_key=info.get("ie_key"))
+        if info.get("_type", "video") != "video":
+            return ydl.process_ie_result(info, download=False)
+    with info_lock:
+        if len(info_cache) >= 50:
+            info_cache.pop(next(iter(info_cache)))
+        info_cache[url] = (now, copy.deepcopy(info))
+    return info
+
+def download_link(opts, url, info=None):
+    """Download using what read_link already found; if that has gone stale, read the link again."""
+    if info:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.process_ie_result(copy.deepcopy(info), download=True)
+        except (yt_dlp.utils.DownloadCancelled, JobError):
+            raise
+        except Exception:
+            with info_lock:
+                info_cache.pop(url, None)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=True)
+
 def run_download_job(job_id, url, media_type, quality, start, end, subs=""):
     try:
-        set_job(job_id, status="downloading", percent=0, detail="Checking link...")
-        probe_opts = base_opts( noplaylist=False, extract_flat=True)
-        with yt_dlp.YoutubeDL(probe_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        set_job(job_id, status="downloading", percent=0, detail="Checking link (can take up to 30 seconds)...")
+        info = read_link(url)
+        check_cancel(job_id)
         is_playlist = info.get("_type") == "playlist" and info.get("entries")
         if is_playlist:
             entries = [e for e in info["entries"] if e]
@@ -361,7 +408,7 @@ def run_download_job(job_id, url, media_type, quality, start, end, subs=""):
             s, e = resolve_range(total, start, end)
             run_playlist_download_job(job_id, url, media_type, quality, info.get("title"), s, e, subs)
         else:
-            run_single_download_job(job_id, url, media_type, quality, subs)
+            run_single_download_job(job_id, url, media_type, quality, subs, info)
     except yt_dlp.utils.DownloadCancelled:
         remove_job_files(job_id)
         set_job(job_id, status="cancelled", detail="Cancelled")
@@ -372,7 +419,7 @@ def run_download_job(job_id, url, media_type, quality, start, end, subs=""):
         else:
             set_job(job_id, status="error", error=friendly_error_message(ex))
 
-def run_single_download_job(job_id, url, media_type, quality, subs=""):
+def run_single_download_job(job_id, url, media_type, quality, subs="", info=None):
     def hook(d):
         check_cancel(job_id)
         check_limits(d)
@@ -389,9 +436,7 @@ def run_single_download_job(job_id, url, media_type, quality, subs=""):
     apply_media_opts(opts, media_type, subs)
     title = "download"
     if media_type != "srt":
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            title = safe_name(info.get("title"))
+        title = safe_name(download_link(opts, url, info).get("title"))
     if subs or media_type == "srt":
         lang = subs or "en"
         set_job(job_id, status="processing", percent=100, detail="Fetching subtitles...")
@@ -548,6 +593,10 @@ def info_page(page):
 def google_verification():
     return "google-site-verification: google7f332598abb08dc8.html", 200, {"Content-Type": "text/html; charset=utf-8"}
 
+def best_thumb(info):
+    thumbs = [t for t in info.get("thumbnails") or [] if str(t.get("url", "")).startswith("https://")]
+    return max(thumbs, key=lambda t: t.get("preference") or 0)["url"] if thumbs else None
+
 @app.route("/api/info", methods=["POST"])
 def api_info():
     if is_rate_limited(request.remote_addr, limit=20, window=60, bucket="info"):
@@ -559,9 +608,7 @@ def api_info():
     if bad:
         return jsonify({"error": bad}), 400
     try:
-        opts = base_opts( noplaylist=False, extract_flat=True)
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info = read_link(url)
         if info.get("_type") == "playlist" and info.get("entries"):
             entries = [e for e in info["entries"] if e]
             count = info.get("playlist_count") or len(entries)
@@ -572,7 +619,7 @@ def api_info():
             return jsonify({"type": "playlist", "title": info.get("title"), "count": count,
                             "thumbnail": thumb, "too_large": count > MAX_PLAYLIST_SIZE,
                             "max_batch": MAX_PLAYLIST_SIZE})
-        return jsonify({"type": "video", "title": info.get("title"), "thumbnail": info.get("thumbnail"),
+        return jsonify({"type": "video", "title": info.get("title"), "thumbnail": info.get("thumbnail") or best_thumb(info),
                         "duration": info.get("duration"), "uploader": info.get("uploader")})
     except Exception as ex:
         return jsonify({"error": friendly_error_message(ex)}), 400
