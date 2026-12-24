@@ -13,6 +13,9 @@ if sys.stdout is None:  # started in the background with pythonw: write to a fil
     sys.stdout = sys.stderr = open("live.log", "w", encoding="utf-8", buffering=1)
 os.environ.pop("TRUST_PROXY", None)  # waitress reads the real visitor IP itself (below)
 os.environ.setdefault("ALLOWED_ORIGINS", "https://tayyabsdownloader.pythonanywhere.com")  # our second address
+if os.path.exists("contact-email.txt"):  # private: this file is in .gitignore
+    with open("contact-email.txt", encoding="utf-8") as f:
+        os.environ.setdefault("CONTACT_EMAIL", f.read().strip())
 import app
 
 PORT = 5000

@@ -6,6 +6,14 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2714%27 fill=%27%237c5cff%27/%3E%3Cpath d=%27M32 14v24m-12-10l12 12 12-12M18 50h28%27 stroke=%27white%27 stroke-width=%278%27 fill=%27none%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E">
 <title>Tayyab's Downloader - Free Online Video Downloader (MP4, MP3, Subtitles)</title>
 <meta name="description" content="Tayyab's Downloader: free online video downloader. Paste a public link, choose MP4, MP3 or subtitles, and download. Playlist support, live progress and download history.">
+<link rel="canonical" href="{{ site_url }}/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Tayyab's Downloader">
+<meta property="og:title" content="Tayyab's Downloader - Free Online Video Downloader">
+<meta property="og:description" content="Paste a public link, choose MP4, MP3 or subtitles, and save it to your device. For content you own or have permission to download.">
+<meta property="og:url" content="{{ site_url }}/">
+<meta name="twitter:card" content="summary">
+<script type="application/ld+json" nonce="{{ csp_nonce }}">{"@context":"https://schema.org","@type":"WebApplication","name":"Tayyab's Downloader","url":"{{ site_url }}/","applicationCategory":"MultimediaApplication","operatingSystem":"Any","browserRequirements":"Requires JavaScript","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}</script>
 <style>
   :root{
     --c1:#7c5cff; --c2:#22d3ee; --ink:#f1f2f6; --mute:#a3a9c0;
@@ -108,13 +116,14 @@
   .card2:hover{transform:translateY(-3px);border-color:rgba(124,92,255,.6);box-shadow:0 0 24px rgba(124,92,255,.35)}
   .card2 .ico{font-size:1.6rem}
   .card2 h3{margin:8px 0 6px;font-size:1.05rem}
-  .card2 p{margin:0;color:#c0c5db;font-size:.92rem}
+  .card2 p{margin:0;color:#c0c5db;font-size:.92rem} .card2 p a{color:var(--c2)}
   .num{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;font-weight:800;color:#0b0d1f;background:linear-gradient(135deg,var(--c2),var(--c1));box-shadow:0 0 14px rgba(34,211,238,.6)}
   .note{margin-top:14px;text-align:center;font-size:.82rem;color:var(--mute)}
 
   footer{border-top:1px solid var(--line);background:rgba(8,10,24,.8);backdrop-filter:blur(10px);padding:28px clamp(14px,4vw,34px) 34px;text-align:center}
   footer .apps{max-width:860px;margin:10px auto 14px;color:#c0c5db;font-size:.9rem}
-  footer .links a{color:var(--c2);text-decoration:none;margin:0 10px}
+  footer .links a{display:inline-block;color:var(--c2);text-decoration:none;margin:0 10px}
+  .ad{text-align:center;height:0;overflow:hidden}.ad.ready{height:auto;margin:26px auto}.ad small{display:block;color:var(--mute);margin-bottom:6px}.ad iframe{border:0;max-width:100%}
   footer .links a:hover{text-shadow:0 0 12px rgba(34,211,238,.9)}
   footer small{display:block;max-width:760px;margin:14px auto 0;color:var(--mute);font-size:.78rem}
 
@@ -225,7 +234,8 @@
     </div>
   </div>
 
-  <!-- ===== supported platforms ===== -->
+  {% if ad_units %}<aside class="ad" id="ad" aria-label="Advertisement"><small>Advertisement</small><div data-ad></div></aside>
+  {% endif %}<!-- ===== supported platforms ===== -->
   <section class="block" id="platforms">
     <h2>Works with your favourite apps</h2>
     <p class="lead">Paste a public link from any of these sites and download it in seconds.</p>
@@ -258,13 +268,35 @@
       <div class="card2"><div class="ico">&#128193;</div><h3>Download history</h3><p>Open <b>All downloads</b> to see what you've downloaded before and reuse a link with one click.</p></div>
     </div>
   </section>
+  <!-- ===== questions ===== -->
+  <section class="block" id="faq">
+    <h2>Questions people ask</h2>
+    <p class="lead">Short answers, with links to more detail.</p>
+    <div class="grid g-feat">
+      <div class="card2"><h3>Is it free?</h3><p>Yes. You don't need an account or a password, and there is nothing to install.</p></div>
+      <div class="card2"><h3>Which videos can I download?</h3><p>Only videos you own, videos in the public domain, or videos you have permission to save. Check the rules of the site the video is on as well.</p></div>
+      <div class="card2"><h3>Which quality should I pick?</h3><p>720p suits most phones, and 1080p is better on a laptop or TV. See the <a href="/video-quality-guide">video quality guide</a>.</p></div>
+      <div class="card2"><h3>How do I use the subtitle file?</h3><p>Give it the same name as the video and keep both in one folder. See <a href="/how-to-use-srt-subtitles">how to use SRT subtitles</a>.</p></div>
+      <div class="card2"><h3>Why doesn't my link work?</h3><p>The video may be private, need a login, or be blocked in some countries. Sites also change often, so a link can stop working for a while.</p></div>
+      <div class="card2"><h3>Do you keep my files?</h3><p>No. Prepared files are deleted shortly after your download, and within about an hour in any case.</p></div>
+    </div>
+  </section>
+  <!-- ===== guides ===== -->
+  <section class="block" id="guides">
+    <h2>Video guides</h2>
+    <p class="lead">Help with saving, playing, shrinking and reusing videos.</p>
+    <div class="grid g-feat">
+      {% for slug, title, card in guide_cards %}<div class="card2"><h3>{{ title }}</h3><p>{{ card }} <a href="/{{ slug }}" aria-label="Read: {{ title }}">Read the guide</a></p></div>
+      {% endfor %}
+    </div>
+  </section>
 </main>
 
 <footer>
   <a class="brand" href="/" style="justify-content:center"><span class="logo">&#11015;</span>Tayyab's Downloader</a>
   <div class="apps" id="footer-apps"></div>
   <div class="links">
-    <a href="/about">About</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/contact">Contact</a>
+    <a href="/about">About</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/contact">Contact</a><a href="/copyright">Copyright</a><a href="/guides">Guides</a>
   </div>
   <small>Free tool: paste a public video link, choose a format, and download. No password and no installs. Only download content you own or have permission to download.
   All platform names belong to their respective owners; this site is not affiliated with or endorsed by them.</small>
@@ -580,5 +612,19 @@ $("type").addEventListener("change",()=>{ $("quality").disabled = $("type").valu
 $("dl-btn").addEventListener("click",downloadVideo);
 $("url").addEventListener("keydown",e=>{ if(e.key==="Enter") downloadVideo(); });
 </script>
+{% if ad_units %}<script nonce="{{ csp_nonce }}">
+(function(){
+  const units={{ ad_units|tojson }}, partner={{ ad_partner|tojson }};
+  document.querySelectorAll("[data-ad]").forEach(function(box){
+    const name=box.clientWidth>=units.desktop[1]?"desktop":"mobile", f=document.createElement("iframe");
+    f.width=units[name][1]; f.height=units[name][2]; f.title="Advertisement"; f.scrolling="no";
+    f.setAttribute("sandbox","allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox");
+    // stay hidden until the ad script has loaded, so visitors never see an empty box
+    addEventListener("message",function(e){ if(e.origin===partner && e.source===f.contentWindow && e.data==="ad-ready") box.parentNode.classList.add("ready"); });
+    f.src=partner+"/ad-frame/"+name;
+    box.appendChild(f);
+  });
+})();
+</script>{% endif %}
 </body>
 </html>

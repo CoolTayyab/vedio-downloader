@@ -1,7 +1,8 @@
 from flask import Flask, request, send_file, jsonify, render_template, g
+from guides import COPYRIGHT_PAGE, GUIDES
 from flask_cors import CORS
 import yt_dlp
-import copy, uuid, os, glob, io, time, threading, webbrowser, zipfile, re, secrets, shutil, socket, ipaddress
+import copy, json, uuid, os, glob, io, time, threading, webbrowser, zipfile, re, secrets, shutil, socket, ipaddress
 import urllib.request
 from urllib.parse import urlparse, parse_qs, parse_qsl, urlencode, urljoin
 from collections import defaultdict
@@ -600,6 +601,7 @@ def index():
     return render_template("index.html")
 
 # ---- simple info pages (About / Privacy / Terms / Contact) ----
+SITE_URL = os.environ.get("SITE_URL", "https://tayyabsdownloader.pythonanywhere.com").rstrip("/")  # main address, used for canonical links and the sitemap
 CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "your-email@example.com")  # set CONTACT_EMAIL on the host, or edit here
 
 PAGES = {
@@ -612,7 +614,7 @@ PAGES = {
 <p>You do not need an account to use the tool. On your first visit you may create an optional profile (a name and an optional email) and the tool keeps a list of your recent downloads. <strong>Both are stored only in your own browser (local storage) on your device and are never sent to our server.</strong> You can delete them at any time from the profile window in the top-right corner, or by clearing your browser data.</p>
 <p><strong>Links you paste</strong> are sent to our server only to prepare your file. Prepared files are deleted automatically shortly after your download finishes (and in any case within about an hour).</p>
 <p><strong>Logs:</strong> like most servers, our hosting may keep technical logs such as IP address and request time for security and abuse prevention.</p>
-<p><strong>Cookies and advertising:</strong> this site does not currently set tracking cookies. If advertising is added in the future, this page will be updated to describe it.</p>
+<p><strong>Cookies and advertising:</strong> our own code does not set tracking cookies. The home page can show a banner from Adsterra, marked "Advertisement". Adsterra and its advertisers may use cookies or similar technologies and receive your IP address and browser details to show and measure ads. The banner runs in a separate frame and cannot read the links you paste, your profile or your download history. See the <a href="https://adsterra.com/privacy-policy/" rel="nofollow noopener" target="_blank">Adsterra privacy policy</a>.</p>
 <p>If you have questions, contact us at the email on the Contact page.</p>"""),
     "terms": ("Terms of Use", """
 <p>By using this tool you agree to the following:</p>
@@ -626,23 +628,131 @@ PAGES = {
     "contact": ("Contact", """
 <p>For questions, copyright concerns or feedback, email us at:</p>
 <p><strong>{email}</strong></p>"""),
+    "video-quality-guide": ("Which Video Quality Should You Choose? 360p to 1080p", """
+<p>Choose 720p for watching on a phone, 1080p for a laptop or TV, and 360p or 480p when storage or data is short. The rest of this page explains why, and when audio only is the better choice.</p>
+<h2>What the numbers mean</h2>
+<p>The number is the height of the picture in pixels. A 1080p widescreen video is 1920 by 1080 pixels, and a 720p one is 1280 by 720. More pixels show more detail, but they also make a bigger file.</p>
+<table>
+<tr><th>Quality</th><th>Widescreen size</th><th>Good for</th></tr>
+<tr><td>360p</td><td>640 x 360</td><td>Talks and lectures on a small screen, very little storage</td></tr>
+<tr><td>480p</td><td>854 x 480</td><td>Phones, when you want a small file</td></tr>
+<tr><td>720p</td><td>1280 x 720</td><td>Most phones and tablets</td></tr>
+<tr><td>1080p</td><td>1920 x 1080</td><td>Laptops, monitors and TVs, or video you plan to edit</td></tr>
+</table>
+<h2>A higher number can't add detail</h2>
+<p>If a video was uploaded in 480p, nothing can turn it into a real 1080p video. When the quality you pick isn't available, you get the closest one below it.</p>
+<h2>How much space will it need?</h2>
+<p>It depends on the length and on how much moves on screen. A slideshow with a voice stays small, while sport or gaming footage of the same length can be several times bigger. If you are saving a long series, download one video first and check its size.</p>
+<h2>When MP3 makes more sense</h2>
+<p>If you only need to listen, as with your own recorded lecture or podcast, choose MP3. The file is far smaller than video, and it plays with the screen off.</p>
+<p>Reading along helps too. See <a href="/how-to-use-srt-subtitles">how to use SRT subtitles</a>.</p>"""),
+    "how-to-use-srt-subtitles": ("How to Use SRT Subtitles on a Phone or Computer", """
+<p>Put the SRT file in the same folder as the video and give both the same name, for example lecture.mp4 and lecture.srt. Most video players will then load the subtitles on their own.</p>
+<h2>What is an SRT file?</h2>
+<p>It is a plain text file. Each entry has a number, a start and end time, and the words to show:</p>
+<pre>1
+00:00:01,000 --&gt; 00:00:04,000
+Welcome to the first lesson.</pre>
+<p>Because it is only text, you can open it in Notepad, fix a spelling mistake and save it again.</p>
+<h2>On a computer</h2>
+<ol>
+<li>Open the video in VLC, which is a free player.</li>
+<li>If the subtitles don't appear, open the Subtitle menu and choose Add Subtitle File.</li>
+<li>Pick your SRT file.</li>
+</ol>
+<h2>On a phone</h2>
+<p>Use a player that supports subtitle files, such as VLC for Android or iPhone. Copy both files to the same folder, open the video, and choose the subtitle track from the player's menu.</p>
+<h2>Common problems</h2>
+<ul>
+<li><strong>Strange symbols instead of Urdu, Hindi or Arabic:</strong> open the file in Notepad, choose Save As and set the encoding to UTF-8.</li>
+<li><strong>The words come too early or too late:</strong> VLC can shift them. On a computer, press G or H while the video plays.</li>
+<li><strong>No subtitles to download:</strong> not every video has them, and the automatic ones can contain mistakes.</li>
+</ul>
+<p>Choosing a file size as well? Read the <a href="/video-quality-guide">video quality guide</a>.</p>"""),
 }
 
+# search result descriptions, one per info page
+PAGE_DESCRIPTIONS = {
+    "about": "What Tayyab's Downloader does, how it handles your files, and what it never asks you for.",
+    "privacy": "How Tayyab's Downloader treats the links you paste, your files, server logs and the optional profile kept in your browser.",
+    "terms": "The rules for using Tayyab's Downloader, including downloading only content you own or have permission to save.",
+    "contact": "How to contact Tayyab's Downloader with a question, feedback or a copyright concern.",
+    "video-quality-guide": "360p, 480p, 720p or 1080p? See what each video quality is good for, how it affects file size, and when an MP3 is the better choice.",
+    "how-to-use-srt-subtitles": "Learn how to open SRT subtitles with a video on a phone or computer, and how to fix wrong symbols and bad timing.",
+}
+
+# guide articles and the copyright page live in guides.py
+for _slug, (_title, _description, _card, _body) in GUIDES.items():
+    PAGES[_slug], PAGE_DESCRIPTIONS[_slug] = (_title, _body), _description
+PAGES["copyright"], PAGE_DESCRIPTIONS["copyright"] = (COPYRIGHT_PAGE[0], COPYRIGHT_PAGE[2]), COPYRIGHT_PAGE[1]
+
+GUIDE_CARDS = [(_slug, _guide[0], _guide[2]) for _slug, _guide in GUIDES.items()] + [
+    ("video-quality-guide", PAGES["video-quality-guide"][0], "360p to 1080p, and when MP3 is the better choice."),
+    ("how-to-use-srt-subtitles", PAGES["how-to-use-srt-subtitles"][0], "Open them, fix strange symbols and correct the timing."),
+]
+PAGES["guides"] = ("Video Guides", "<p>Practical help with saving, playing, shrinking and reusing videos.</p>" + "".join(
+    f'<h2><a href="/{slug}">{title}</a></h2><p>{card}</p>' for slug, title, card in GUIDE_CARDS))
+PAGE_DESCRIPTIONS["guides"] = "Simple guides to backing up your videos, choosing a format and quality, fixing playback, using subtitles and finding free-to-use videos."
+
 PAGE_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2714%27 fill=%27%237c5cff%27/%3E%3Cpath d=%27M32 14v24m-12-10l12 12 12-12M18 50h28%27 stroke=%27white%27 stroke-width=%278%27 fill=%27none%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E"><title>{title} - Video Downloader</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2714%27 fill=%27%237c5cff%27/%3E%3Cpath d=%27M32 14v24m-12-10l12 12 12-12M18 50h28%27 stroke=%27white%27 stroke-width=%278%27 fill=%27none%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E"><title>{title} | Tayyab's Downloader</title>
+<meta name="description" content="{description}"><link rel="canonical" href="{canonical}">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Tayyab's Downloader"><meta property="og:title" content="{title}">
+<meta property="og:description" content="{description}"><meta property="og:url" content="{canonical}"><meta name="twitter:card" content="summary">
 <style>body{{margin:0;min-height:100vh;font-family:'Segoe UI',Arial,sans-serif;color:#f1f2f6;background:#0f1224;padding:24px}}
 .box{{max-width:720px;margin:0 auto;background:#171b2e;border-radius:16px;padding:28px;line-height:1.6}}
 h1{{margin-top:0;background:linear-gradient(90deg,#7c5cff,#22d3ee);-webkit-background-clip:text;background-clip:text;color:transparent}}
-a{{color:#22d3ee}}nav{{margin-top:22px;font-size:.9rem}}nav a{{margin-right:14px}}</style></head><body>
+a{{color:#22d3ee}}nav{{margin-top:22px;font-size:.9rem}}nav a{{margin-right:14px}}
+table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #2c3252;padding:8px;text-align:left}}pre{{background:#0f1224;padding:12px;border-radius:8px;overflow-x:auto}}
+*{{box-sizing:border-box}}h1,p,li{{overflow-wrap:anywhere}}td,th{{overflow-wrap:break-word}}nav a{{display:inline-block}}@media(max-width:520px){{body{{padding:12px}}.box{{padding:18px}}h1{{font-size:1.6rem}}table{{font-size:.88rem}}th,td{{padding:6px}}}}</style></head><body>
 <div class="box"><h1>{title}</h1>{body}
-<nav><a href="/">Home</a><a href="/about">About</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/contact">Contact</a></nav></div></body></html>"""
+<nav><a href="/">Home</a><a href="/about">About</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/contact">Contact</a><a href="/copyright">Copyright</a><a href="/guides">Guides</a></nav></div></body></html>"""
 
 @app.route("/<page>")
 def info_page(page):
     if page not in PAGES:
         return jsonify({"error": "Not found"}), 404
     title, body = PAGES[page]
-    return PAGE_TEMPLATE.format(title=title, body=body.replace("{email}", CONTACT_EMAIL)), 200, {"Content-Type": "text/html; charset=utf-8"}
+    return PAGE_TEMPLATE.format(title=title, body=body.replace("{email}", CONTACT_EMAIL),
+                                description=PAGE_DESCRIPTIONS[page], canonical=f"{SITE_URL}/{page}"), 200, {"Content-Type": "text/html; charset=utf-8"}
+
+@app.route("/robots.txt")
+def robots():
+    return (f"User-agent: *\nDisallow: /api/\nDisallow: /download\nDisallow: /ad-frame/\n\nSitemap: {SITE_URL}/sitemap.xml\n",
+            200, {"Content-Type": "text/plain; charset=utf-8"})
+
+# Adsterra banner on the home page of the main address. Set ADS_ENABLED = False to turn it off.
+# Our ad is loaded from the partner site's address and theirs from ours (/ad-frame), because the ad
+# script needs allow-same-origin to work and must never get that on the page it is shown on.
+ADS_ENABLED = True
+AD_HOST = "https://bauval.org/22/"  # this Adsterra server also works on networks that break QUIC
+AD_PARTNER = os.environ.get("AD_PARTNER", "https://quicklancestudio.pythonanywhere.com")
+AD_SIZES = {"desktop": (None, 468, 60), "mobile": (None, 320, 50)}  # our own banner, served by the partner
+AD_FRAME_UNITS = {"desktop": ("ada0b3c9e40ff4e884efb51e95daedf3", 468, 60), "mobile": ("f98222f479bc9e8c4fc2600eef62dadd", 320, 50)}  # QuickLance units
+PARTNER_ADS_ENABLED = False  # QuickLance banner: off since 2026-12-24 (adult ads are on for it at Adsterra, AdSense review pending)
+
+def show_ads():
+    return ADS_ENABLED and request.host.lower() == urlparse(SITE_URL).netloc
+
+@app.route("/ad-frame/<unit>")
+def ad_frame(unit):
+    """An ad for our partner site. It runs on this address, not theirs, so the ad script cannot read their page."""
+    # Only inside a frame: opened directly, the ad script would run as this site.
+    if not PARTNER_ADS_ENABLED or unit not in AD_FRAME_UNITS or request.headers.get("Sec-Fetch-Dest") != "iframe":
+        return jsonify({"error": "Not found"}), 404
+    key, width, height = AD_FRAME_UNITS[unit]
+    options = json.dumps({"key": key, "format": "iframe", "height": height, "width": width, "params": {}})
+    return (f'<!DOCTYPE html><html><head><meta name="robots" content="noindex"></head><body style="margin:0;overflow:hidden">'
+            f'<script>atOptions={options}</script><script data-cfasync="false" src="{AD_HOST}{key}" '
+            f'onload="parent.postMessage(\'ad-ready\',\'{AD_PARTNER}\')"></script></body></html>', 200, {
+        "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+        "Content-Security-Policy": f"frame-ancestors {AD_PARTNER}"})
+
+@app.route("/sitemap.xml")
+def sitemap():
+    urls = "".join(f"<url><loc>{SITE_URL}/{p}</loc></url>" for p in ("", *PAGES))
+    return (f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>',
+            200, {"Content-Type": "application/xml; charset=utf-8"})
 
 # Google Search Console ownership verification (must be served at the site root)
 @app.route("/google7f332598abb08dc8.html")
@@ -821,17 +931,20 @@ def make_nonce():
 
 @app.context_processor
 def nonce_for_templates():
-    return {"csp_nonce": g.get("csp_nonce", ""), "peer_api": PEER_API, "local_sites": LOCAL_SITES}
+    return {"csp_nonce": g.get("csp_nonce", ""), "peer_api": PEER_API, "local_sites": LOCAL_SITES, "site_url": SITE_URL, "guide_cards": GUIDE_CARDS, "ad_units": AD_SIZES if show_ads() else None, "ad_partner": AD_PARTNER}
 
 @app.after_request
 def security_headers(resp):
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-    resp.headers.setdefault("X-Frame-Options", "DENY")
+    if request.endpoint != "ad_frame":  # that page says who may frame it in its own policy
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     resp.headers.setdefault("Content-Security-Policy",
         "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; "
         f"script-src 'nonce-{g.get('csp_nonce', '')}'; connect-src 'self' {PEER_API}; frame-ancestors 'none'; "
+        f"frame-src 'self' {AD_PARTNER}; "
         "base-uri 'none'; form-action 'self'")
     if request.is_secure:
         resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
